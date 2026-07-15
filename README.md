@@ -1,6 +1,23 @@
-# esp8266_milight_hub [![Build Status](https://travis-ci.org/sidoh/esp8266_milight_hub.svg?branch=master)](https://travis-ci.org/sidoh/esp8266_milight_hub) [![License][shield-license]][info-license]
+# esp8266_milight_hub [![License][shield-license]][info-license]
 
-This is a replacement for a Milight/LimitlessLED remote/gateway hosted on an ESP8266. Leverages [Henryk Plötz's awesome reverse-engineering work](https://hackaday.io/project/5888-reverse-engineering-the-milight-on-air-protocol).
+> **This is a fork** of [sidoh/esp8266_milight_hub](https://github.com/sidoh/esp8266_milight_hub) with a handful of reliability fixes, focused on running the hub on an **ESP32**. See [Fixes in this fork](#fixes-in-this-fork) below. Each fix is also submitted upstream as its own PR.
+
+This is a replacement for a Milight/LimitlessLED remote/gateway hosted on an ESP8266/ESP32. Leverages [Henryk Plötz's awesome reverse-engineering work](https://hackaday.io/project/5888-reverse-engineering-the-milight-on-air-protocol).
+
+## Fixes in this fork
+
+All verified on real hardware (ESP8266-NodeMCU and ESP32-WROOM-32). Each is a standalone commit with its own upstream PR.
+
+| Fix | Problem it solves |
+|-----|-------------------|
+| **ESP32 MQTT boot-loop** | With an MQTT server configured, the ESP32 called `mqttClient->begin()` during boot **before WiFi was up**, hitting the lwIP stack too early and asserting `tcpip_send_msg_wait_sem … (Invalid mbox)`. The device boot-looped forever — dark on the network, on WiFi-config, and on serial. Only appeared on a *cold* boot, so it looked intermittent. Fix defers `begin()` until after WiFi connects. |
+| **Dead jsDelivr CDN loader** | The web UI loader fetched its JS/CSS bundles from a `cdn.jsdelivr.net/gh/sidoh/…` path that no longer resolves, so every page load made a failing CDN request (plus retries) before falling back to the on-device copy — slow, and broken entirely where jsDelivr is blocked. Fix loads the bundles the device already serves, directly. |
+| **Settings page hangs on empty hostname** | The Settings page validates the `/settings` response before rendering; the `hostname` schema required at least one character, but the device legitimately returns an empty hostname ("use default"). That mismatch threw a validation error and the Settings page silently failed to load. Fix accepts an empty hostname. |
+
+### Notes for ESP32 users
+
+- Wire the NRF24 with **CE → GPIO4, CSN → GPIO5** (firmware defaults), SPI on SCK 18 / MOSI 23 / MISO 19, VCC to **3.3V**, and add a decoupling cap across VCC/GND for reliability.
+- Migrating an existing ESP8266 hub's device aliases to an ESP32: pull `GET /aliases` from the old hub and re-create them via `POST /aliases` on the new one (the bulb pairings live in the alias list).
 
 [Milight bulbs](https://www.amazon.com/Mi-light-Dimmable-RGBWW-Spotlight-Smart/dp/B01LPRQ4BK/r) are cheap smart bulbs that are controllable with an undocumented 2.4 GHz protocol. In order to control them, you either need a [remote](https://www.amazon.com/Mi-light-Dimmable-RGBWW-Spotlight-Smart/dp/B01LCSALV6/r?th=1) ($13), which allows you to control them directly, or a [WiFi gateway](http://futlight.com/productlist.aspx?typeid=125) ($30), which allows you to control them with a mobile app or a [UDP protocol](https://github.com/Fantasmos/LimitlessLED-DevAPI).
 
