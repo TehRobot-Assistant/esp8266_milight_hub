@@ -84,6 +84,10 @@ size_t PacketSender::droppedPackets() const {
   return queue.getDroppedPacketCount();
 }
 
+size_t PacketSender::coalescedPackets() const {
+  return queue.getCoalescedPacketCount();
+}
+
 void PacketSender::sendRepeats(size_t num) {
   size_t len = currentPacket->remoteConfig->packetFormatter->getPacketLength();
 

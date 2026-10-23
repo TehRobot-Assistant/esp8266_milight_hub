@@ -25,6 +25,7 @@ public:
   // Return the number of queued packets
   size_t queueLength() const;
   size_t droppedPackets() const;
+  size_t coalescedPackets() const;
 
 private:
   RadioSwitchboard& radioSwitchboard;
