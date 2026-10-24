@@ -204,9 +204,12 @@ void MiLightHttpServer::handleSystemPost(RequestContext& request) {
 }
 
 void MiLightHttpServer::serveSettings() {
-  // Save first to set defaults
-  settings.save();
-  serveFile(SETTINGS_FILE, APPLICATION_JSON);
+  // Serialize the in-memory settings (defaults already applied) rather than
+  // save()-ing and streaming the file: the old path rewrote settings + aliases
+  // to flash on every GET, adding ~1.5s per page load and needless flash wear.
+  StringPrint body;
+  settings.serialize(body);
+  server.send(200, APPLICATION_JSON, body.str());
 }
 
 void MiLightHttpServer::onSettingsSaved(SettingsSavedHandler handler) {
@@ -1016,7 +1019,10 @@ void MiLightHttpServer::handleListGroups() {
   server.send(200, "application/json");
 
   StaticJsonDocument<1024> stateBuffer;
-  WiFiClient client = server.client();
+  WiFiClient rawClient = server.client();
+  // Unbuffered, serializeJson() below sends one TCP packet per byte (~3ms
+  // each on ESP32): 21 groups took ~7s, the bulk of the dashboard's load time.
+  WriteBufferingStream client{rawClient, 1024};
 
   // open array
   server.sendContent("[");
@@ -1051,6 +1057,7 @@ void MiLightHttpServer::handleListGroups() {
     firstGroup = false;
     yield();
   }
+  client.flush();
 
   // close array
   server.sendContent("]");
