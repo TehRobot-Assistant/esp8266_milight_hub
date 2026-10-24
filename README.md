@@ -6,13 +6,15 @@ This is a replacement for a Milight/LimitlessLED remote/gateway hosted on an ESP
 
 ## Fixes in this fork
 
-All verified on real hardware (ESP8266-NodeMCU and ESP32-WROOM-32). Each is a standalone commit with its own upstream PR.
+All verified on real hardware (ESP8266-NodeMCU and ESP32-WROOM-32). Each is a standalone commit; the first three also have upstream PRs.
 
 | Fix | Problem it solves |
 |-----|-------------------|
 | **ESP32 MQTT boot-loop** | With an MQTT server configured, the ESP32 called `mqttClient->begin()` during boot **before WiFi was up**, hitting the lwIP stack too early and asserting `tcpip_send_msg_wait_sem … (Invalid mbox)`. The device boot-looped forever — dark on the network, on WiFi-config, and on serial. Only appeared on a *cold* boot, so it looked intermittent. Fix defers `begin()` until after WiFi connects. |
 | **Dead jsDelivr CDN loader** | The web UI loader fetched its JS/CSS bundles from a `cdn.jsdelivr.net/gh/sidoh/…` path that no longer resolves, so every page load made a failing CDN request (plus retries) before falling back to the on-device copy — slow, and broken entirely where jsDelivr is blocked. Fix loads the bundles the device already serves, directly. |
 | **Settings page hangs on empty hostname** | The Settings page validates the `/settings` response before rendering; the `hostname` schema required at least one character, but the device legitimately returns an empty hostname ("use default"). That mismatch threw a validation error and the Settings page silently failed to load. Fix accepts an empty hostname. |
+| **Slow web UI (10–16 s to load)** | Every JSON API response was written into the TCP socket **one byte at a time** — about 3 ms per byte on an ESP32 — so the dashboard's `/gateways` call alone took 7–12 s for a few KB. `GET /settings` also rewrote the settings and alias files to flash on every page load. Fix buffers responses and serves settings from memory. Measured full load (headless Chromium, to network idle): **10.8 s → 2.7 s** with 14 aliases, **16.1 s → 3.9 s** with 21. |
+| **Group commands silently dropped packets** | The send queue held 20 packets and, once full, overwrote the newest entry — while still reporting every bulb as updated to MQTT/Home Assistant. A Home Assistant light group fans out ~4 packets per bulb, so turning on a 20-bulb group lost ~56 of ~76 packets, and only a few bulbs changed. Fix raises the queue to 128 on ESP32 and merges a new value for the same bulb + field (on/off, brightness, hue, saturation, colour temperature) into the packet already queued. Result: 0 drops on the same test. See [Send queue capacity](#send-queue-capacity). |
 
 ### Notes for ESP32 users
 
@@ -24,6 +26,25 @@ All verified on real hardware (ESP8266-NodeMCU and ESP32-WROOM-32). Each is a st
 This project is a replacement for the wifi gateway.
 
 [This guide](http://blog.christophermullins.com/2017/02/11/milight-wifi-gateway-emulator-on-an-esp8266/) on my blog details setting one of these up.
+
+### Send queue capacity
+
+Commands are queued and transmitted one packet at a time, each repeated `packet_repeats` times (default 50) on every channel in `rf24_channels`. That makes the radio the bottleneck, not the CPU:
+
+| Hardware | Queue size (`MILIGHT_MAX_QUEUED_PACKETS`) | Notes |
+|---|---|---|
+| ESP8266 (NodeMCU, D1 mini, ESP-12) | 20 | ~15 KB free heap; kept at the upstream value. |
+| ESP32 (WROOM-32) | 128 | ~200 KB free heap; the queue costs roughly 13 KB when full. |
+
+Approximate send rate measured at `packet_repeats: 50` on ESP32: **~3 packets/s on one channel, ~2 packets/s with all three** (`LOW`, `MID`, `HIGH`). One Home Assistant `light.turn_on` with colour + brightness costs about **4 packets per bulb** (on, hue, saturation, brightness). A 20-bulb group is therefore ~80 packets, which takes ~25 s to reach the last bulb on one channel. To speed that up, use fewer channels or a lower `packet_repeats` (test the bulbs farthest from the hub after any change).
+
+`GET /about` reports the queue in `queue_stats`:
+
+- `length`: packets waiting right now.
+- `coalesced_packets`: queued updates replaced by a newer value for the same bulb and field. This is expected for effects and sliders; nothing is lost.
+- `dropped_packets`: packets lost because the queue was full. Counts since boot. **If this goes up, commands are going missing**: spread out the automation, use fewer bulbs per call, or speed up sending as described above.
+
+`packet_repeat_throttle_sensitivity` (0 = off) is not a gentle fix for bursts: any packet arriving within `packet_repeat_throttle_threshold` ms of the last one drops the repeats straight to `packet_repeat_minimum`, which can make distant bulbs miss commands.
 
 ## Features
 
@@ -197,6 +218,34 @@ Here's a brief description of supported topics:
 1. `mqtt_update_topic_pattern` - controls the topic that the ESP publishes delta updates to. These are a fairly direct translation of the raw RF packets submitted by milight control devices. They might look something like `{"state":"ON"}`.
 1. `mqtt_state_topic_pattern` - controls the topic that the ESP publishes full state updates to. These are JSON objects that contain the entirety of the current state for a given device. The hub tracks state internally and applies updates as they come in.
 1. `mqtt_client_status_topic` - nothing fancy for this one! It controls the topic that the ESP publishes client status updates to (in MQTT lingo, this is where birth and LWT messages are sent). 
+
+### Running more than one hub
+
+The default topic patterns (`milight/:device_id/:device_type/:group_id` and `milight/states/…`) are the same on every hub. If two hubs share a broker, **each hub subscribes to the other's commands and transmits them too**, roughly doubling radio traffic and filling both queues. They also overwrite each other's `client_status` birth and LWT messages, so Home Assistant availability flaps.
+
+Give each hub its own prefix for all three topics, for example:
+
+| Setting | Hub A | Hub B |
+|---|---|---|
+| `mqtt_topic_pattern` | `milight/house/:device_id/:device_type/:group_id` | `milight/garden/:device_id/:device_type/:group_id` |
+| `mqtt_state_topic_pattern` | `milight/house/states/:device_id/:device_type/:group_id` | `milight/garden/states/:device_id/:device_type/:group_id` |
+| `mqtt_client_status_topic` | `milight/house/client_status` | `milight/garden/client_status` |
+
+These can be set over the API without touching anything else:
+
+```
+curl -X PUT -H 'Content-Type: application/json' http://<hub>/settings \
+  -d '{"mqtt_topic_pattern":"milight/house/:device_id/:device_type/:group_id",
+       "mqtt_state_topic_pattern":"milight/house/states/:device_id/:device_type/:group_id",
+       "mqtt_client_status_topic":"milight/house/client_status"}'
+```
+
+Notes:
+
+- Keep the state topic from matching the command subscription. `milight/house/states/…` has one more level than `milight/house/+/+/+`, so a hub never reacts to its own state messages.
+- **Home Assistant needs no changes.** On reconnect the hub republishes discovery to the same config topic with the same `unique_id` (ESP chip ID + alias name), so existing entities, their IDs, automations and dashboards switch to the new topics in place.
+- The old retained messages stay on the broker (`milight/states/…`, `milight/client_status`). Clear them by publishing an empty retained payload to each, e.g. `mosquitto_pub -r -n -t milight/states/0x1234/rgb_cct/1`.
+- Only `PUT` the keys you are changing. On ESP32, writing back a full settings dump from an ESP8266 (in particular the `wifi_*` fields) can boot-loop the board.
 
 ### Customize state fields
 
